@@ -18,6 +18,8 @@
 <script>if(!window.jspdf){nxLoadScript('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js').catch(function(e){console.error(e)})}</script>
 <style>
 body.nx-lock{overflow:hidden}
+/* anti-leak: never show raw script as page text */
+script{display:none!important}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.4}
@@ -842,6 +844,38 @@ async function syncFromSheet(showToast){
     if(!res.ok) throw new Error('HTTP '+res.status);
     const data = await res.json();
     if(!data || data.ok!==true || !Array.isArray(data.records)) throw new Error(data.error||'Respuesta inválida');
+    // Catálogo de sucursales en Sheet = fuente de verdad (elimina demos locales)
+    if(Array.isArray(data.sucursales) && data.sucursales.length){
+      const fromCat = data.sucursales
+        .filter(s=>s && String(s.nombre||'').trim() && String(s.activa).toLowerCase()!=='false' && String(s.activa).toUpperCase()!=='NO')
+        .map(s=>({
+          id: String(s.id||'').trim() || vendorSlugId(s.nombre),
+          name: String(s.nombre).trim(),
+          zone: String(s.region||'').trim(),
+          source: 'sheet'
+        }));
+      if(fromCat.length){
+        vendors = fromCat;
+        window.vendors = vendors;
+        const keepIds = new Set(vendors.map(v=>v.id));
+        const keepNames = new Set(vendors.map(v=>normalize(v.name)));
+        // Limpia registros/metas locales de sucursales que ya no están en el catálogo (demos)
+        dailyRecords = dailyRecords.filter(r=>{
+          if(r.source==='sheet') return true; // se filtrarán con seenSheetIds más abajo
+          const v = vendors.find(x=>x.id===r.vendorId) || findVendor((vendors.find(x=>x.id===r.vendorId)||{}).name);
+          if(keepIds.has(r.vendorId)) return true;
+          // si el nombre del vendor local ya no existe en catálogo, fuera
+          const old = (load(LS.v,[])||[]).find(x=>x.id===r.vendorId);
+          if(old && keepNames.has(normalize(old.name))) return true;
+          return false;
+        });
+        metas = metas.filter(m=>{
+          if(m.source==='sheet') return true;
+          if(keepIds.has(m.vendorId)) return true;
+          return false;
+        });
+      }
+    }
     const seenSheetIds = new Set();
     (data.records||[]).forEach(r=>{
       if(!r.vendedor || !validISODate(r.fecha)) return;
@@ -883,6 +917,22 @@ async function syncFromSheet(showToast){
     const dismissed=load('sd2_alertsdismissed',{});
     remoteHistory.forEach(h=>{ const k=String(h.vendorId)+'|'+String(h.period); if(h.dismissed) dismissed[k]=true; else delete dismissed[k]; });
     save('sd2_alertsdismissed',dismissed);
+    // Si hay catálogo, vuelve a fijarlo como lista visible (tras upserts de registros/metas)
+    if(Array.isArray(data.sucursales) && data.sucursales.length){
+      const byName = {};
+      vendors.forEach(v=>{ byName[normalize(v.name)] = v; });
+      data.sucursales.forEach(s=>{
+        if(!s || !String(s.nombre||'').trim()) return;
+        if(String(s.activa).toUpperCase()==='NO' || String(s.activa).toLowerCase()==='false') return;
+        const nm = String(s.nombre).trim();
+        const id = String(s.id||'').trim() || vendorSlugId(nm);
+        const zone = String(s.region||'').trim();
+        const prev = byName[normalize(nm)];
+        if(prev){ prev.id = prev.id || id; prev.zone = zone || prev.zone; prev.name = nm; }
+        else { byName[normalize(nm)] = {id, name:nm, zone, source:'sheet'}; }
+      });
+      vendors = Object.values(byName);
+    }
     window.vendors = vendors;
     save(LS.v, vendors); save(LS.r, dailyRecords); save(LS.m, metas); save(LS.dias, diasHabilesPorPeriodo);
     setSyncStatus('✅ Sincronizado ' + new Date().toLocaleTimeString('es-CL'));
@@ -1708,17 +1758,14 @@ window.addEventListener('online', ()=>{ if(sheetUrl) syncFromSheet(false); });
  async function postAction(body){if(typeof sheetUrl==='undefined'||!sheetUrl)throw new Error('Conecta primero Google Sheets en la configuración de NEXUS.');const res=await fetch(sheetUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({...body,token:(typeof sheetToken!=='undefined'?sheetToken:'')})});if(!res.ok)throw new Error('HTTP '+res.status);const j=await res.json();if(!j?.ok)throw new Error(j?.error||'El servidor no confirmó la acción');return j}
  function renderDiagnostics(){if(typeof aggregateRows!=='function')return;const rows=getActiveRows();const counts={red:0,yellow:0,green:0};rows.forEach(r=>counts[levelD(r)]++);$d('ndiRed').textContent=counts.red;$d('ndiYellow').textContent=counts.yellow;$d('ndiGreen').textContent=counts.green;
   $d('ndiRows').innerHTML=rows.length?rows.slice().sort((a,b)=>({red:0,yellow:1,green:2}[levelD(a)]??3)-({red:0,yellow:1,green:2}[levelD(b)]??3)).map(r=>{const l=levelD(r), actions=recommendations(r,l);return `<article class="diag-row"><div style="flex:1"><strong>${escD(r.vendorName)}</strong> <span class="diag-pill ${l==='red'?'diag-red':l==='yellow'?'diag-yellow':'diag-green'}">${labelD(l)}</span><p>${escD(explain(r,l).slice(0,4).join(' '))}</p><p><b>Acciones:</b> ${escD(actions.join(' · '))}</p></div><button type="button" data-ndi-report="${escD(r.vendorId)}">Ver informe</button></article>`}).join(''):'<div class="diag-row">No hay sucursales evaluables en el período seleccionado. Revisa el período, las metas y los registros.</div>';
-  $d('ndiRows').querySelectorAll('[data-ndi-report]').forEach(b=>b.onclick=()=>{const r=rows.find(x=>String(x.vendorId)===b.dataset.ndiReport);if(!r)return;const l=levelD(r),text=reportText(r,l);const w=window.open('','_blank');if(w){w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>Diagnóstico NEXUS</title><body style="font:15px system-ui;max-width:850px;margin:32px auto;padding:0 16px;white-space:pre-wrap"><button onclick="window.print()">Imprimir / Guardar PDF</button><h1>Diagnóstico Inteligente NEXUS</h1><pre style="white-space:pre-wrap;font:inherit">'+escD(text)+'</pre>
-<script>
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', function () {
-    navigator.serviceWorker.register('./sw.js').catch(function (e) {
-      console.warn('NEXUS SW no registrado:', e);
-    });
-  });
-}
-</script>
-</body></html>');w.document.close()}else{navigator.clipboard?.writeText(text).then(()=>notify('Informe copiado')).catch(()=>notify('Permite ventanas emergentes para abrir el informe'))}});
+  $d('ndiRows').querySelectorAll('[data-ndi-report]').forEach(b=>b.onclick=()=>{const r=rows.find(x=>String(x.vendorId)===b.dataset.ndiReport);if(!r)return;const l=levelD(r),text=reportText(r,l);
+  const htmlDoc='<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Diagnóstico NEXUS</title></head><body style="font:15px system-ui;max-width:850px;margin:32px auto;padding:0 16px"><button onclick="window.print()">Imprimir / Guardar PDF</button><h1>Diagnóstico Inteligente NEXUS</h1><pre style="white-space:pre-wrap;font:inherit">'+escD(text)+'</pre></body></html>';
+  const blob=new Blob([htmlDoc],{type:'text/html;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const w=window.open(url,'_blank');
+  if(w){setTimeout(()=>URL.revokeObjectURL(url),10000)}
+  else{navigator.clipboard?.writeText(text).then(()=>notify('Informe copiado')).catch(()=>notify('Permite ventanas emergentes para abrir el informe'))}
+});
   // Primer render fija línea base sin disparar falsos correos por estados ya existentes.
   const prev=(()=>{try{return JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){return {}}})();const next={...prev};const changes=[];
   rows.forEach(r=>{const l=levelD(r),key=r.vendorId+'|'+r.period,old=prev[key];if(initialised&&old&&old!==l&&l!=='other'){changes.push({vendorId:r.vendorId,vendorName:r.vendorName,period:r.period,from:old,to:l,report:reportText(r,l)});}next[key]=l});
@@ -1734,7 +1781,7 @@ if ('serviceWorker' in navigator) {
  $d('ndiSaveEmail').onclick=async()=>{const email=$d('ndiEmail').value.trim();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return alert('Ingresa un correo válido.');try{await postAction({action:'configureDiagnostics',recipient:email});localStorage.setItem(EMAIL,email);$d('ndiStatus').textContent='Correo guardado en Apps Script. Usa “Enviar prueba” para confirmar autorización.'}catch(e){$d('ndiStatus').textContent='No se pudo guardar el correo: '+e.message}};
  $d('ndiSendTest').onclick=async()=>{try{const email=$d('ndiEmail').value.trim()||localStorage.getItem(EMAIL)||'';if(!email)throw new Error('Guarda primero un correo.');const r=await postAction({action:'sendDiagnosticTest',recipient:email});$d('ndiStatus').textContent='Solicitud de prueba procesada: '+(r.message||'revisa tu bandeja y spam.')}catch(e){$d('ndiStatus').textContent='Prueba no confirmada: '+e.message}};
  $d('ndiDigestNow').onclick=async()=>{try{const rows=getActiveRows();const r=await postAction({action:'sendDiagnosticDigest',recipient:$d('ndiEmail').value.trim()||localStorage.getItem(EMAIL)||'',rows:rows.map(x=>({vendorName:x.vendorName,period:x.period,status:levelD(x),report:reportText(x,levelD(x))}))});$d('ndiStatus').textContent='Resumen procesado: '+(r.message||'revisa tu correo.')}catch(e){$d('ndiStatus').textContent='No se pudo generar el resumen: '+e.message}};
- window.addEventListener('nexus:rendered',renderDiagnostics);setTimeout(renderDiagnostics,800);setTimeout(renderDiagnostics,2500);
+ window.addEventListener('nexus:rendered',renderDiagnostics);setTimeout(renderDiagnostics,600);
 })();
 </script>
 
@@ -1767,10 +1814,10 @@ if ('serviceWorker' in navigator) {
     const gap=18;
     const scrollTarget=()=>{
       const top=box.getBoundingClientRect().top + window.pageYOffset - headerH - gap;
-      window.scrollTo({top:Math.max(0,top),behavior:'smooth'});
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      window.scrollTo({top:Math.max(0,top),behavior: reduce ? 'auto' : 'smooth'});
     };
-    // Espera a que el layout termine de actualizarse antes de calcular la posición.
-    requestAnimationFrame(()=>requestAnimationFrame(scrollTarget));
+    requestAnimationFrame(scrollTarget);
     return true;
   };
   switch(key){
@@ -1802,6 +1849,16 @@ const set=o=>{h.classList.toggle('nx-open',o);b.setAttribute('aria-expanded',Str
 b.addEventListener('click',e=>{e.stopPropagation();set(!h.classList.contains('nx-open'))});
 h.addEventListener('click',e=>{if(e.target.closest('.top-row>.btn:not(#btnRecord)'))set(false)});
 document.addEventListener('click',e=>{if(!h.contains(e.target))set(false)});})();
+</script>
+
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('./sw.js').catch(function (e) {
+      console.warn('NEXUS SW no registrado:', e);
+    });
+  });
+}
 </script>
 </body>
 </html>
